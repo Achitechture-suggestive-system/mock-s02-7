@@ -67,3 +67,36 @@ The recorded results were captured before the publication commit; their
 product source hashes identify the exact measured implementation. Portable
 runners retain the timed worker used for that capture. This change and its
 benchmark were developed with AI assistance and are presented for review.
+
+## Actual neural embedding benchmark
+
+The [neural capture](recorded-neural-2026-12-13.json) runs actual
+`sentence-transformers/paraphrase-albert-small-v2` weights pinned to commit
+`9d490b476eb5291c7885bb6d4961318740493cf2`, through the existing embedding
+adapter, BM25F and RRF. It samples every fifth target's English paraphrase
+from the existing fixture: 12 distinct inputs.
+
+Across three paired trials after an excluded warmup pair, median batch time
+falls from **1,266.04 to 941.70 ms (25.62%)**. All 12 complete outputs match in
+every pair, including unchanged top-5 target hits (11/12). Each measured worker
+makes 13 actual uncached query encodings: 12 paraphrases plus the shared context
+query. Model weights and the fixed corpus embeddings are warmed equally before
+timing, using the experiment's existing corpus cache; corpus snapshot creation,
+query inference and full-result hashing remain inside the timer.
+
+This is warm-corpus **hybrid retrieval**, not cold model startup, BGE reranking,
+generation, independent relevance evaluation or production latency. The model
+is a benchmark adapter choice, not a newly trained model. Raw timings, complete
+digests, model revision and library versions are retained. Hash equality is
+checked within each pair; paths/library versions can change hashes across
+machines. Use the same baseline checkout and historical KB described above.
+
+```sh
+# Install the repository's semantic extras in an isolated environment first.
+python benchmarks/retrieval/download-neural-model.py
+python benchmarks/retrieval/neural-benchmark.py --baseline-repo ../retrieval-before --kb-root ../architecture-kb-benchmark
+```
+
+The download helper is pinned to the recorded revision and writes only to the
+ignored `runs` directory. Neural comparisons use four CPU threads and fresh
+processes; model download, imports and corpus-embedding warmup are excluded.
