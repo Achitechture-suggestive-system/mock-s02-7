@@ -24,6 +24,7 @@ from arch_context_pipeline.pipeline import (
     SentenceTransformerCrossEncoderReranker,
     SentenceTransformerEmbeddingProvider,
     normalize_input,
+    prepare_corpus,
     retrieve,
     write_json,
 )
@@ -175,13 +176,16 @@ def main() -> None:
     config = RetrievalConfig(rrf_k=60, candidate_multiplier=5)
     rows: list[dict[str, Any]] = []
     started = time.perf_counter()
+    # The experiment holds the KB fixed across all variants. Reuse only the
+    # file-derived corpus/index; model calls and ranking remain unchanged.
+    corpus = prepare_corpus(args.kb_root, config=config)
 
     for index, (target, domain, source_query, paraphrase) in enumerate(CASES, 1):
         for variant, query_text in (("source_vocab", source_query), ("paraphrase", paraphrase)):
             query_id = f"EVAL-{index:03d}-{variant}"
             normalized = make_input(query_id, query_text)
-            rrf_output = retrieve(args.kb_root, normalized, top_k=10, config=config, semantic_provider=embedding)
-            bge_output = retrieve(args.kb_root, normalized, top_k=10, config=config, semantic_provider=embedding, reranker=bge)
+            rrf_output = retrieve(args.kb_root, normalized, top_k=10, config=config, semantic_provider=embedding, prepared_corpus=corpus)
+            bge_output = retrieve(args.kb_root, normalized, top_k=10, config=config, semantic_provider=embedding, reranker=bge, prepared_corpus=corpus)
             rrf_query = next(item for item in rrf_output["queries"] if item["query_id"] == query_id)
             bge_query = next(item for item in bge_output["queries"] if item["query_id"] == query_id)
             rrf_rank = rank_of(rrf_query["candidate_pool"], target, "rrf_rank")
