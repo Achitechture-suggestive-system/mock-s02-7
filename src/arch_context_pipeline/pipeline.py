@@ -8,9 +8,11 @@ import unicodedata
 import urllib.error
 import urllib.request
 from collections import Counter, defaultdict
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Iterable, Mapping, Protocol, Sequence
 
 
@@ -591,6 +593,45 @@ def _build_field_index(units: Sequence[Mapping[str, Any]], config: RetrievalConf
     return {"documents": documents, "document_frequency": dict(document_frequency), "idf": idf, "average_lengths": average_lengths}
 
 
+@dataclass(frozen=True)
+class PreparedCorpus:
+    """Reusable retrieval data for an unchanged KB snapshot.
+
+    Create with prepare_corpus(); treat its internal containers as read-only.
+    The caller must rebuild after changing any KB files. This is explicit
+    snapshot reuse, not an automatically invalidated filesystem cache.
+    """
+
+    kb_root: Path
+    config: RetrievalConfig
+    _index: dict[str, Any]
+    _units: list[dict[str, Any]]
+    _exclusions: list[dict[str, Any]]
+    _field_index: dict[str, Any]
+    _unit_by_id: dict[str, dict[str, Any]]
+
+
+def prepare_corpus(kb_root: Path, *, config: RetrievalConfig | None = None) -> PreparedCorpus:
+    """Read/tokenize one corpus once for a batch of queries over a fixed KB."""
+    source_config = config or RetrievalConfig()
+    # Frozen dataclasses do not freeze caller-owned dictionaries: copy them so
+    # changing the original config cannot silently change a prepared snapshot.
+    snapshot_config = RetrievalConfig(
+        k1=source_config.k1,
+        rrf_k=source_config.rrf_k,
+        candidate_multiplier=source_config.candidate_multiplier,
+        field_weights=MappingProxyType(dict(source_config.field_weights)),
+        field_b=MappingProxyType(dict(source_config.field_b)),
+    )
+    index = read_json(kb_root / "derived" / "retrieval" / "production-index.json")
+    units, exclusions = build_evidence_units(kb_root, index)
+    return PreparedCorpus(
+        kb_root.resolve(), snapshot_config, index, units, exclusions,
+        _build_field_index(units, snapshot_config),
+        {str(unit["evidence_id"]): unit for unit in units},
+    )
+
+
 def _bm25f_score(
     query_tf: Mapping[str, int],
     field_counts: Mapping[str, Mapping[str, int]],
@@ -716,16 +757,26 @@ def retrieve(
     config: RetrievalConfig | None = None,
     semantic_provider: EmbeddingProvider | None = None,
     reranker: Reranker | None = None,
+    prepared_corpus: PreparedCorpus | None = None,
 ) -> dict[str, Any]:
-    """Retrieve source-grounded evidence units for each normalized query."""
+    """Retrieve evidence; optionally reuse data from an unchanged KB snapshot.
+
+    Without prepared_corpus, files are read afresh on every call as before.
+    """
     if top_k < 1:
         raise ValueError("top_k must be positive")
-    config = config or RetrievalConfig()
-    index = read_json(kb_root / "derived" / "retrieval" / "production-index.json")
+    config = config or (prepared_corpus.config if prepared_corpus is not None else RetrievalConfig())
+    if prepared_corpus is not None:
+        if prepared_corpus.kb_root != kb_root.resolve():
+            raise ValueError("Prepared corpus belongs to a different KB root")
+        if prepared_corpus.config != config:
+            raise ValueError("Prepared corpus uses a different retrieval config")
+    corpus = prepared_corpus if prepared_corpus is not None else prepare_corpus(kb_root, config=config)
+    index = corpus._index
     queries, query_exclusions = build_retrieval_queries(requirements)
-    units, evidence_exclusions = build_evidence_units(kb_root, index)
-    field_index = _build_field_index(units, config)
-    unit_by_id = {str(unit["evidence_id"]): unit for unit in units}
+    units, evidence_exclusions = corpus._units, corpus._exclusions
+    field_index = corpus._field_index
+    unit_by_id = corpus._unit_by_id
     pattern_cache: dict[str, dict[str, Any]] = {}
 
     semantic_vectors: dict[str, list[float]] = {}
@@ -1048,7 +1099,7 @@ def retrieve(
                 "field_weights": dict(config.field_weights),
                 "field_b": dict(config.field_b),
                 "score_interpretation": "lexical ranking score; not a probability or confidence",
-                "legacy_index_field_weights": index.get("field_weights", {}),
+                "legacy_index_field_weights": dict(index.get("field_weights", {})),
                 "legacy_weights_classification": "existing project heuristic",
             },
             "semantic": semantic_method,
@@ -1087,12 +1138,12 @@ def retrieve(
         },
         "exclusions": {
             "input_requirements": query_exclusions,
-            "kb_evidence": evidence_exclusions,
+            "kb_evidence": deepcopy(evidence_exclusions),
         },
         "index_stats": {
             "evidence_unit_count": len(units),
             "document_frequency_terms": len(field_index["idf"]),
-            "average_field_lengths": field_index["average_lengths"],
+            "average_field_lengths": dict(field_index["average_lengths"]),
             "field_names": list(RETRIEVAL_FIELDS),
         },
         "claim_boundary": "Retrieval provides source-grounded evidence and precedent, not proof that a new system has the same architecture.",

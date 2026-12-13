@@ -10,6 +10,9 @@ correctness, runtime behavior, performance hay production readiness.
 
 ## Pipeline hiện tại
 
+Benchmark tối ưu corpus/index cho batch truy vấn và hướng dẫn tái lập:
+[`benchmarks/retrieval`](benchmarks/retrieval/README.md).
+
 ```text
 English query JSON
   -> normalize requirements
